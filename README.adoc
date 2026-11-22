@@ -145,6 +145,33 @@ Every exclusion comes from one cross-check: syncpoint indices are performed meas
 
 GAPS is distributed for non-commercial research use only and should not be redistributed; see https://aim-qmul.github.io/GAPS/. The HuggingFace mirror's MIT tag conflicts with those terms.
 
+== EGDB pipeline
+
+1.8 hours of electric guitar (Chen et al., ICASSP 2022): 240 clips recorded through a hexaphonic pickup and summed to one clean DI channel, with per-string MIDI labels.
+Hosted only as a Google Drive folder, so the download needs `gdown` (`pip install -e '.[egdb]'`).
+
+[source,bash]
+----
+python -m resono.data.datasets.egdb download      # DI + labels, ~550 MB; --tones Marshall Mesa ... for re-amped copies
+python -m resono.data.datasets.egdb preprocess    # --tone T writes dataset 'egdb-{t}' from the same labels
+python -m resono.data.datasets.egdb partition     # everything in train; --official holds out clips 216-240
+----
+
+Drive rate-limits anonymous downloads after about 50 files. The downloader backs off and retries, and re-running it resumes from where it stopped.
+
+Each MIDI has six note tracks, *high E first* (the Guitar-TECHS order, reversed into resono's 0 = low E). Tempo and resolution differ per file and are read from the file, not assumed. Stems are zero-padded clip numbers, `001`-`240`. `manifest.json` in the cache records what each clip needed repaired.
+
+=== What was measured
+
+* *Onsets need no correction.* `resono.data.align measure` puts the attack a median 3.3 ms before the label (p10-p90 −12 to +7 ms over 83 measurable clips), well under one frame. The authors placed onsets with a detector run on each string's own DI channel and then checked them by hand, which is why these are tighter than the pickup-tracked Guitar-TECHS labels.
+* *Offsets are tablature durations*, onset plus written length, so they are the weakest labels. On 1,121 notes the written duration runs past the next note on the same string. Preprocessing ends such a note at the next onset, since a string sounds one pitch at a time; 11 notes reduced to zero length are dropped. There are also 43 re-strikes of the same pitch with no note-off in between, each split into two notes.
+* *84 of 35,662 notes (0.24%) lie below the open pitch of the string they are labelled on*, mostly one per clip, typically exactly an adjacent-string interval low: probably the right pitch entered on the wrong string's track. They are kept; the counts are in the manifest.
+* *Clip 197's audio ends before its tablature does.* It is 31.2 s of audio against 55.7 s of MIDI, ending on a chord that rings out. The 172 notes past the audio end are discarded on rasterising; the rest align.
+* *Clips 1-60 come in groups of 5-10 with identical lengths.* They are different pieces (uncorrelated audio, different labels), not duplicates.
+* *Pitch is piecewise constant*: no pitch bend in the MIDI.
+
+The README gives no licence; treat EGDB as research-only and do not redistribute it.
+
 == Inspecting labels against audio
 
 Plots the preprocessed labels over the audio they describe, to check by eye that ground truth lands where the notes actually are.
