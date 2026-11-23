@@ -16,6 +16,10 @@ class Dataset(TorchDataset):
         {stem}-voiced.npy  bool     same shape as pitch
         {stem}-onset.npy   bool     same shape as pitch (True on note starts)
 
+    Each item also carries its track's stem and the name of the dataset it
+    came from ('dataset'), so a training loop can treat datasets differently,
+    e.g. leave one out of a single loss term.
+
     Items are fixed-size chunks of consecutive frames. The sampler controls
     which chunks are drawn and in what order — __getitem__ just loads whatever
     global frame index it receives.
@@ -59,8 +63,8 @@ class Dataset(TorchDataset):
         self.hop_size      = hop_size
         self.window_frames = window_frames
 
-        # (prefix_path, n_frames, stem) per track.
-        self._items: list[tuple[Path, int, str]] = []
+        # (prefix_path, n_frames, stem, dataset name) per track.
+        self._items: list[tuple[Path, int, str, str]] = []
 
         for name in datasets:
             partition_file = Path(partitions_dir) / f"{name}.json"
@@ -72,11 +76,11 @@ class Dataset(TorchDataset):
                 pitch    = np.load(dataset_dir / f"{stem}-pitch.npy", mmap_mode="r")
                 n_frames = pitch.shape[-1]
                 if n_frames >= window_frames:
-                    self._items.append((dataset_dir / stem, n_frames, stem))
+                    self._items.append((dataset_dir / stem, n_frames, stem, name))
 
         # Cumulative frame counts enable O(log n) global-index → item lookup.
         self._cum: list[int] = [0]
-        for _, n, _ in self._items:
+        for _, n, _, _ in self._items:
             self._cum.append(self._cum[-1] + n)
 
         # Lazily-populated per-process cache of open memmaps, keyed by prefix.
@@ -95,7 +99,7 @@ class Dataset(TorchDataset):
     # ------------------------------------------------------------------
 
     def _build_indices(self, build_onset: bool) -> None:
-        for item_idx, (prefix, n_frames, _) in enumerate(self._items):
+        for item_idx, (prefix, n_frames, _, _) in enumerate(self._items):
             voiced = np.load(f"{prefix}-voiced.npy", mmap_mode="r")
 
             # Collapse strings: a frame is voiced if any string is active.
@@ -131,7 +135,7 @@ class Dataset(TorchDataset):
         discard predictions beyond each track's true length when reassembling.
         """
         indices = []
-        for item_idx, (_, n_frames, _) in enumerate(self._items):
+        for item_idx, (_, n_frames, _, _) in enumerate(self._items):
             offset = self._cum[item_idx]
             for f in range(0, n_frames, self.window_frames):
                 indices.append(offset + f)
@@ -161,7 +165,7 @@ class Dataset(TorchDataset):
     def __getitem__(self, idx: int) -> dict:
         item_idx               = bisect.bisect_right(self._cum, idx) - 1
         frame                  = idx - self._cum[item_idx]
-        prefix, n_frames, stem = self._items[item_idx]
+        prefix, n_frames, stem, name = self._items[item_idx]
 
         W = self.window_frames
         H = self.hop_size
@@ -199,4 +203,5 @@ class Dataset(TorchDataset):
             "voiced": torch.from_numpy(voiced_slice),
             "onset":  torch.from_numpy(onset_slice),
             "stem":   stem,
+            "dataset": name,
         }

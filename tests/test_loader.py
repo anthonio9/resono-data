@@ -30,6 +30,7 @@ def test_train_batch_shapes(fake_dataset):
     assert batch["pitch"].shape  == (4, 6, W)
     assert batch["voiced"].shape == (4, 6, W)
     assert len(batch["stem"])    == 4
+    assert batch["dataset"]      == ["guitarset"] * 4
 
 
 def test_inference_batch_shapes(fake_dataset):

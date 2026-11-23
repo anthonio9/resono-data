@@ -73,6 +73,12 @@ def test_item_contains_stem(fake_dataset):
     assert len(item["stem"]) > 0
 
 
+def test_item_contains_dataset_name(fake_dataset):
+    ds   = make_dataset(fake_dataset)
+    item = ds[ds.voiced_idx[0]]
+    assert item["dataset"] == "guitarset"
+
+
 # ---------------------------------------------------------------------------
 # Boundary zero-padding
 # ---------------------------------------------------------------------------
