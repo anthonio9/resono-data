@@ -13,6 +13,22 @@ apply    writes a corrected copy of the dataset under another cache root:
          Audio and any other files are hard-linked (copied across devices).
          alignment.json records what was done; a dataset that already has
          one is refused, so a correction is never applied twice.
+
+         labels chooses which label arrays move: all three (the default),
+         only "onset", or only "voiced" and "pitch" (the note), which always
+         move together since a pitch label means something only on a voiced
+         frame. The others are hard-linked unchanged. It lets the onset
+         target sit at another offset from the note, e.g. one frame after
+         the voicing so the onset head hears some of the tone before it has
+         to name the string. Only constant and per-track modes move whole
+         tracks; snap moves single note starts in all three at once and
+         needs them all. Moving some labels of an aligned dataset again
+         needs force; the source's record is kept under "previous".
+
+         partitions and split choose which tracks move: only that split of
+         the partition file (e.g. train), so validation and test keep the
+         source labels and are scored as before. The other tracks are
+         hard-linked whole.
 """
 import json
 import multiprocessing
@@ -29,6 +45,19 @@ from resono.data.align.snapper import Prior
 LABELS = ("onset", "voiced", "pitch")
 MODES = ("constant", "per-track", "snap")
 RECORD = "alignment.json"
+# The subsets of LABELS that may move on their own (apply's labels).
+LABEL_GROUPS = (LABELS, ("onset",), ("voiced", "pitch"))
+
+
+def label_group(labels) -> tuple[str, ...]:
+    """labels as one of LABEL_GROUPS, in LABELS order; ValueError otherwise."""
+    chosen = tuple(kind for kind in LABELS if kind in set(labels))
+    unknown = set(labels) - set(LABELS)
+    if unknown or chosen not in LABEL_GROUPS:
+        raise ValueError(
+            f"labels must be all of {LABELS}, only onset, or voiced and pitch "
+            f"together, not {tuple(labels)}")
+    return chosen
 
 
 def stems_of(dataset_dir: Path) -> list[str]:
@@ -106,6 +135,17 @@ def summary(priors: dict[str, Prior | None], dataset_prior: Prior | None,
     return "\n".join(lines)
 
 
+def _split_stems(partitions: Path, split: str) -> set[str]:
+    """The stems of one split of a partition file."""
+    with open(partitions) as f:
+        splits = json.load(f)
+    if split not in splits:
+        raise ValueError(f"{partitions} has no split {split!r}; it has {sorted(splits)}")
+    if not splits[split]:
+        raise ValueError(f"split {split!r} in {partitions} is empty")
+    return set(splits[split])
+
+
 def _link_or_copy(source: Path, target: Path) -> None:
     try:
         os.link(source, target)
@@ -116,10 +156,28 @@ def _link_or_copy(source: Path, target: Path) -> None:
 def apply(
     dataset_dir: Path, output_dir: Path, sample_rate: int, hop_size: int, mode: str,
     shift_frames: int = 0, workers: int | None = None, force: bool = False,
+    labels=LABELS, partitions: Path | None = None, split: str | None = None,
 ) -> dict:
-    """Write the corrected dataset to output_dir (a dataset directory); -> the record."""
+    """Write the corrected dataset to output_dir (a dataset directory); -> the record.
+
+    labels: which label arrays move (see the module docstring); the rest are
+    hard-linked from the source as they are.
+
+    partitions, split: a partition file ({"train": [stems], "valid": ...})
+    and one of its splits; only that split's tracks move. The others are
+    hard-linked whole, labels included, and listed in the record under
+    "unmoved_stems". It lets training see labels that validation and test
+    do not, e.g. onset targets a frame later, while every metric is still
+    scored on the source labels. Both or neither must be given. A stem of
+    the split that is not in the dataset is an error, so a partition file
+    for another dataset cannot pass silently.
+    """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, not {mode!r}")
+    labels = label_group(labels)
+    if mode == "snap" and labels != LABELS:
+        raise ValueError("snap moves single note starts in all three label arrays; "
+                         "use constant or per-track to move only some labels")
     dataset_dir, output_dir = Path(dataset_dir), Path(output_dir)
     if dataset_dir.resolve() == output_dir.resolve():
         raise ValueError("output must be a different directory from the source")
@@ -131,8 +189,21 @@ def apply(
     stems = stems_of(dataset_dir)
     if not stems:
         raise FileNotFoundError(f"No cached tracks with onset labels in {dataset_dir}")
+    unmoved_stems = []
+    if (partitions is None) != (split is None):
+        raise ValueError("partitions and split go together")
+    if split is not None:
+        split_stems = _split_stems(Path(partitions), split)
+        unknown = split_stems - set(stems)
+        if unknown:
+            raise ValueError(f"{len(unknown)} stems of split {split!r} in {partitions} "
+                             f"are not in {dataset_dir}, e.g. {sorted(unknown)[0]!r}")
+        unmoved_stems = [s for s in stems if s not in split_stems]
+        stems = [s for s in stems if s in split_stems]
     frame_ms = hop_size / sample_rate * 1000
 
+    # The priors are measured on every track, moved or not: the more lone
+    # notes, the better the dataset prior.
     priors, dataset_prior, snaps = {}, None, {}
     if mode != "constant":
         priors, dataset_prior = measure(dataset_dir, sample_rate, hop_size, workers)
@@ -148,17 +219,23 @@ def apply(
     output_dir.mkdir(parents=True, exist_ok=True)
     record = {"source": str(dataset_dir.resolve()), "mode": mode,
               "sample_rate": sample_rate, "hop_size": hop_size,
+              "labels": list(labels),
+              "partitions": str(Path(partitions).resolve()) if partitions else None,
+              "split": split,
               "dataset_prior": dataset_prior._asdict() if dataset_prior else None,
-              "tracks": {}}
+              "tracks": {}, "unmoved_stems": unmoved_stems}
+    if (dataset_dir / RECORD).exists():  # aligned before (force): keep the history
+        with open(dataset_dir / RECORD) as f:
+            record["previous"] = json.load(f)
     for stem in stems:
         prior = priors.get(stem)
         if mode == "constant":
             frames = shift_frames
         else:
             frames = round((prior or dataset_prior).shift_ms / frame_ms)
-        labels = _load(dataset_dir, stem)
-        onset, voiced, pitch = translate(labels["onset"], labels["voiced"], labels["pitch"],
-                                         frames)
+        source_labels = _load(dataset_dir, stem)
+        onset, voiced, pitch = translate(source_labels["onset"], source_labels["voiced"],
+                                         source_labels["pitch"], frames)
         entry = {"shift_frames": frames,
                  "prior": prior._asdict() if prior else None}
         if mode == "snap":
@@ -173,10 +250,13 @@ def apply(
                                              note.frame + frames, snap.sample // hop_size)
             entry.update(status=status, moved=moved, notes=len(notes))
         record["tracks"][stem] = entry
-        for kind, array in (("onset", onset), ("voiced", voiced), ("pitch", pitch)):
-            np.save(output_dir / f"{stem}-{kind}.npy", array)
+        moved_labels = {"onset": onset, "voiced": voiced, "pitch": pitch}
+        for kind in labels:
+            np.save(output_dir / f"{stem}-{kind}.npy", moved_labels[kind])
 
-    label_files = {f"{s}-{kind}.npy" for s in stems for kind in LABELS}
+    # Everything not written above is linked: unmoved labels, and every
+    # file of the tracks outside the split.
+    label_files = {f"{s}-{kind}.npy" for s in stems for kind in labels}
     for source in dataset_dir.iterdir():
         if source.is_file() and source.name not in label_files and source.name != RECORD:
             _link_or_copy(source, output_dir / source.name)
@@ -189,8 +269,13 @@ def apply_summary(record: dict) -> str:
     tracks = record["tracks"].values()
     frames = [t["shift_frames"] for t in tracks]
     values, counts = np.unique(frames, return_counts=True)
-    lines = [f"{len(frames)} tracks, mode {record['mode']}; frames moved per track: "
+    moved = record.get("labels", list(LABELS))
+    lines = [f"{len(frames)} tracks, mode {record['mode']}, labels {', '.join(moved)}; "
+             "frames moved per track: "
              + ", ".join(f"{v:+d} x{c}" for v, c in zip(values, counts))]
+    if record.get("split"):
+        lines.append(f"only split {record['split']} moved; "
+                     f"{len(record['unmoved_stems'])} other tracks kept as they are")
     if record["mode"] == "snap":
         status = {}
         for t in tracks:

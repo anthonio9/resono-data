@@ -238,6 +238,110 @@ def test_apply_refuses_to_align_twice(cache, tmp_path):
                        shift_frames=-3, workers=1)
 
 
+def test_apply_onset_only_moves_the_onsets_and_links_the_note(cache, tmp_path):
+    dataset, _, _ = cache
+    out = tmp_path / "onset1" / "toy"
+    record = pipeline.apply(dataset, out, SR, HOP, "constant", shift_frames=1,
+                            workers=1, labels=["onset"])
+    before = np.flatnonzero(np.load(dataset / "take-onset.npy").any(0))
+    after = np.flatnonzero(np.load(out / "take-onset.npy").any(0))
+    assert (after == before + 1).all()
+    for kind in ("voiced", "pitch", "audio"):
+        assert (out / f"take-{kind}.npy").samefile(dataset / f"take-{kind}.npy")
+    assert record["labels"] == ["onset"]
+    assert "labels onset;" in pipeline.apply_summary(record)
+
+
+def test_apply_note_only_moves_voicing_and_pitch_together(cache, tmp_path):
+    dataset, _, _ = cache
+    out = tmp_path / "note" / "toy"
+    pipeline.apply(dataset, out, SR, HOP, "constant", shift_frames=-3, workers=1,
+                   labels=["pitch", "voiced"])
+    assert (out / "take-onset.npy").samefile(dataset / "take-onset.npy")
+    for kind in ("voiced", "pitch"):
+        before = np.load(dataset / f"take-{kind}.npy")
+        assert (np.load(out / f"take-{kind}.npy")[:, :-3] == before[:, 3:]).all()
+
+
+@pytest.mark.parametrize("labels", [["voiced"], ["pitch"], ["onset", "pitch"],
+                                    ["onset", "voiced"], ["tempo"], []])
+def test_apply_refuses_to_split_the_note(cache, tmp_path, labels):
+    dataset, _, _ = cache
+    with pytest.raises(ValueError, match="labels must be"):
+        pipeline.apply(dataset, tmp_path / "out" / "toy", SR, HOP, "constant",
+                       shift_frames=1, workers=1, labels=labels)
+
+
+def test_apply_snap_needs_every_label(cache, tmp_path):
+    dataset, _, _ = cache
+    with pytest.raises(ValueError, match="snap"):
+        pipeline.apply(dataset, tmp_path / "out" / "toy", SR, HOP, "snap",
+                       workers=1, labels=["onset"])
+
+
+def test_apply_on_an_aligned_dataset_keeps_its_record(cache, tmp_path):
+    dataset, _, _ = cache
+    aligned = tmp_path / "aligned" / "toy"
+    pipeline.apply(dataset, aligned, SR, HOP, "constant", shift_frames=-3, workers=1)
+    out = tmp_path / "onset1" / "toy"
+    record = pipeline.apply(aligned, out, SR, HOP, "constant", shift_frames=1,
+                            workers=1, force=True, labels=["onset"])
+    assert record["previous"]["tracks"]["take"]["shift_frames"] == -3
+    assert record["previous"]["labels"] == ["onset", "voiced", "pitch"]
+    onset = np.flatnonzero(np.load(dataset / "take-onset.npy").any(0))
+    voiced = np.load(dataset / "take-voiced.npy").any(0)
+    assert (np.flatnonzero(np.load(out / "take-onset.npy").any(0)) == onset - 2).all()
+    assert (np.load(out / "take-voiced.npy").any(0)[:-3] == voiced[3:]).all()
+
+
+@pytest.fixture
+def two_track_cache(cache, tmp_path):
+    """The toy dataset with a second take, and a partition file putting
+    'take' in train and 'other' in valid."""
+    dataset, _, _ = cache
+    for kind in ("audio", "onset", "voiced", "pitch"):
+        np.save(dataset / f"other-{kind}.npy", np.load(dataset / f"take-{kind}.npy"))
+    partitions = tmp_path / "toy.json"
+    partitions.write_text(json.dumps({"train": ["take"], "valid": ["other"], "test": []}))
+    return dataset, partitions
+
+
+def test_apply_split_moves_only_that_split(two_track_cache, tmp_path):
+    dataset, partitions = two_track_cache
+    out = tmp_path / "onset1" / "toy"
+    record = pipeline.apply(dataset, out, SR, HOP, "constant", shift_frames=1, workers=1,
+                            labels=["onset"], partitions=partitions, split="train")
+    before = np.flatnonzero(np.load(dataset / "take-onset.npy").any(0))
+    assert (np.flatnonzero(np.load(out / "take-onset.npy").any(0)) == before + 1).all()
+    for kind in ("audio", "onset", "voiced", "pitch"):
+        assert (out / f"other-{kind}.npy").samefile(dataset / f"other-{kind}.npy")
+    assert list(record["tracks"]) == ["take"]
+    assert record["split"] == "train" and record["unmoved_stems"] == ["other"]
+    assert "only split train moved; 1 other tracks" in pipeline.apply_summary(record)
+
+
+def test_apply_split_needs_its_partition_file(two_track_cache, tmp_path):
+    dataset, partitions = two_track_cache
+    with pytest.raises(ValueError, match="go together"):
+        pipeline.apply(dataset, tmp_path / "a" / "toy", SR, HOP, "constant",
+                       shift_frames=1, workers=1, split="train")
+    with pytest.raises(ValueError, match="no split 'training'"):
+        pipeline.apply(dataset, tmp_path / "b" / "toy", SR, HOP, "constant",
+                       shift_frames=1, workers=1, partitions=partitions, split="training")
+    with pytest.raises(ValueError, match="empty"):
+        pipeline.apply(dataset, tmp_path / "c" / "toy", SR, HOP, "constant",
+                       shift_frames=1, workers=1, partitions=partitions, split="test")
+
+
+def test_apply_split_refuses_a_partition_file_for_another_dataset(two_track_cache, tmp_path):
+    dataset, _ = two_track_cache
+    wrong = tmp_path / "wrong.json"
+    wrong.write_text(json.dumps({"train": ["take", "someone-else"]}))
+    with pytest.raises(ValueError, match="not in"):
+        pipeline.apply(dataset, tmp_path / "out" / "toy", SR, HOP, "constant",
+                       shift_frames=1, workers=1, partitions=wrong, split="train")
+
+
 def test_apply_refuses_to_overwrite_its_source(cache):
     dataset, _, _ = cache
     with pytest.raises(ValueError, match="different directory"):

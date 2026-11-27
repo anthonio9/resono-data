@@ -8,6 +8,8 @@
                                         [--shift-frames N | --shift-ms MS]
                                         [--cache-dir DIR] [--sample-rate SR]
                                         [--hop-size HOP] [--workers N] [--force]
+                                        [--labels {onset,voiced,pitch} ...]
+                                        [--partitions FILE --split NAME]
 
 measure prints each track's label shift and the constant correction it
 suggests. apply writes OUTPUT_ROOT/NAME/: the same tracks with corrected
@@ -15,6 +17,17 @@ labels (audio hard-linked) and an alignment.json describing the change.
 Training reads one cache root for all its datasets, so a dataset that needs
 no correction can be put next to the others with --mode constant
 --shift-frames 0.
+
+--labels moves only some label arrays and links the rest: "onset" alone, or
+"voiced pitch" together. --partitions FILE --split NAME moves only that
+split's tracks, so validation and test keep the source labels. To put the
+training onset targets one frame after the voicing of an already aligned
+root:
+
+    python -m resono.data.align apply --dataset guitarset-pickup \\
+        --cache-dir data/cache-aligned --output-root data/cache-aligned-onset1 \\
+        --mode constant --shift-frames 1 --labels onset --force \\
+        --partitions data/partitions/guitarset-pickup.json --split train
 """
 import argparse
 import sys
@@ -45,6 +58,16 @@ def main() -> None:
                                help="constant mode: milliseconds, rounded to frames")
             p.add_argument("--force", action="store_true",
                            help="align a dataset that was already aligned")
+            p.add_argument("--labels", nargs="+", choices=pipeline.LABELS,
+                           default=list(pipeline.LABELS),
+                           help="label arrays to move: all three (default), "
+                                "onset alone, or voiced and pitch together; "
+                                "the rest are linked unchanged. Not with snap")
+            p.add_argument("--partitions", type=Path, default=None,
+                           help="partition file (with --split): move only that "
+                                "split's tracks and link the others unchanged")
+            p.add_argument("--split", default=None,
+                           help="the split of --partitions to move, e.g. train")
     args = parser.parse_args()
 
     dataset_dir = args.cache_dir / args.dataset
@@ -65,7 +88,8 @@ def main() -> None:
         record = pipeline.apply(dataset_dir, args.output_root / args.dataset,
                                 args.sample_rate, args.hop_size, args.mode,
                                 shift_frames=frames or 0, workers=args.workers,
-                                force=args.force)
+                                force=args.force, labels=args.labels,
+                                partitions=args.partitions, split=args.split)
         print(f"{args.dataset} -> {args.output_root / args.dataset}: "
               + pipeline.apply_summary(record))
     except (FileNotFoundError, FileExistsError, ValueError) as error:
